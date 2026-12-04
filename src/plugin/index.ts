@@ -2,7 +2,7 @@ import { definePlugin, getRequestContext } from "emdash";
 import type { PageFragmentContribution, PluginContext, PluginDescriptor, PublicPageContext, ResolvedPlugin } from "emdash";
 
 export const PLUGIN_ID = "8am";
-const VERSION = "0.2.3";
+const VERSION = "0.2.4";
 const PACKAGE_NAME = "emdash-8am";
 
 export function eightAm(): PluginDescriptor {
@@ -94,12 +94,35 @@ async function entryRef(page: PublicPageContext, ctx: PluginContext): Promise<st
 	return `<span hidden data-emdash-ref='${escapeAttr(JSON.stringify(ref))}'></span>`;
 }
 
+const TRAILING_SLASHES = /\/+$/;
+const LIST_SEPARATOR = /[,\n]/;
+
 export function createPlugin(): ResolvedPlugin {
 	return definePlugin({
 		id: PLUGIN_ID,
 		version: VERSION,
 		capabilities: ["hooks.page-fragments:register", "content:read"],
 		hooks: {
+			"page:metadata": async (event, ctx) => {
+				if (event.page.path !== "/" || (await ctx.settings.get<boolean>("organizationSchema")) === false) return null;
+				const logo = ((await ctx.settings.get<string>("organizationLogo")) || "").trim();
+				if (!logo) return null;
+				const site = (event.page.siteUrl || ctx.site.url).replace(TRAILING_SLASHES, "") + "/";
+				const size = Number(await ctx.settings.get<number>("organizationLogoSize")) || 0;
+				const profiles = ((await ctx.settings.get<string>("organizationProfiles")) || "").split(LIST_SEPARATOR).map((s) => s.trim()).filter(Boolean);
+				return {
+					kind: "jsonld",
+					id: "organization",
+					graph: {
+						"@context": "https://schema.org",
+						"@type": "Organization",
+						name: event.page.siteName || ctx.site.name,
+						url: site,
+						logo: { "@type": "ImageObject", url: new URL(logo, site).href, ...(size ? { width: size, height: size } : {}) },
+						...(profiles.length ? { sameAs: profiles } : {}),
+					},
+				};
+			},
 			"page:fragments": async (event, ctx) => {
 				const out: PageFragmentContribution[] = [];
 				if ((await ctx.settings.get<boolean>("delayCaptcha")) !== false) {
@@ -135,6 +158,30 @@ export function createPlugin(): ResolvedPlugin {
 					label: "Preview Toolbar",
 					description: "Turns the site's editor toolbar into a draft preview: it only appears on pages with unpublished changes, its switch reads Preview mode (shows the draft), and it gets Open in admin and Publish. Off: EmDash's own toolbar, whose Edit mode can't edit page-builder content in place.",
 					default: true,
+				},
+				organizationSchema: {
+					type: "boolean",
+					label: "Organization Schema",
+					description: "Adds Organization structured data to the homepage: the site's name, URL, logo and profiles. Search engines read the logo from it. Needs a Logo URL below.",
+					default: true,
+				},
+				organizationLogo: {
+					type: "string",
+					label: "Logo URL",
+					description: "A square PNG of the logo at a public address that won't change, for example /logo.png. At least 112 x 112.",
+					default: "",
+				},
+				organizationLogoSize: {
+					type: "number",
+					label: "Logo Size",
+					description: "The logo's width in pixels (it is square), for example 1024. Optional.",
+					default: 0,
+				},
+				organizationProfiles: {
+					type: "string",
+					label: "Profile URLs",
+					description: "The organization's social profiles, separated by commas, for example its LinkedIn page.",
+					default: "",
 				},
 				refreshCache: {
 					type: "boolean",

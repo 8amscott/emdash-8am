@@ -37,6 +37,17 @@ export default defineConfig({
 "push:live": "emdash-8am push"
 ```
 
+A push replaces all content on live, so it first checks live against how it stood after the last pull or push. If anything was edited there since, it lists the edits and stops:
+
+```
+Edited on live since the last pull or push:
+  ec_pages: faq changed (updated_at, page_builder)
+  _emdash_menu_items: Platform added
+Not pushed. Pull first (it replaces local content, so redo local edits after it), or make the change on live. --overwrite pushes anyway and replaces those edits.
+```
+
+`--dry-run` shows the same check without copying. `--yes` skips the typed confirmation but not this check. `--overwrite` pushes over the listed edits.
+
 Pages load site-wide data in their own frontmatter, so cache tags reach the response:
 
 ```astro

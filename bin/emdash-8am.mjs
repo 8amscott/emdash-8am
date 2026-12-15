@@ -4,16 +4,19 @@
 // Content tables are replaced in one transaction and missing media files are copied.
 // Each side keeps its own accounts, passkeys, API tokens, comments, form submissions,
 // plugin settings (secrets are encrypted per environment) and logs.
+// A push refuses when live was edited since the last pull or push, and lists the edits.
 import { getPlatformProxy, unstable_readConfig } from "wrangler";
-import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { execSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline/promises";
 
 const direction = process.argv[2];
 const yes = process.argv.includes("--yes");
 const dryRun = process.argv.includes("--dry-run");
-if (!["pull", "push"].includes(direction)) throw new Error("usage: emdash-8am pull|push [--dry-run | --yes]");
+const overwrite = process.argv.includes("--overwrite");
+if (!["pull", "push"].includes(direction)) throw new Error("usage: emdash-8am pull|push [--dry-run | --yes] [--overwrite]");
 
 const CONTENT_TABLES = [
 	"revisions", "media", "media_folders", "taxonomies", "content_taxonomies",
@@ -25,6 +28,9 @@ const CONTENT_TABLES = [
 	"_emdash_content_references", "_emdash_relations", "_emdash_revision_prune_queue",
 ];
 const CONTENT_PREFIXES = ["_emdash_media_usage"];
+// Synced tables EmDash also changes by itself (revision pruning, media-usage upkeep): a change here is not an edit
+const UPKEEP_TABLES = ["revisions", "_emdash_revision_prune_queue"];
+const UPKEEP_PREFIXES = ["_emdash_media_usage"];
 // Collection tables are dropped and recreated from the source, so content-type changes move too
 const COLLECTION_PREFIX = "ec_";
 // Content rows inside tables that otherwise stay
@@ -81,11 +87,58 @@ const isKept = (t) => KEPT_TABLES.includes(t) || KEPT_PREFIXES.some((p) => t.sta
 const unknown = sourceTables.filter((t) => !t.startsWith(COLLECTION_PREFIX) && !isContent(t) && !isKept(t));
 if (unknown.length) throw new Error(`Unclassified tables (add them to sync.mjs as content or kept): ${unknown.join(", ")}`);
 
+const isSynced = (t) => t.startsWith(COLLECTION_PREFIX) || isContent(t) || t in CONTENT_ROWS;
+// Live as it stood after the last pull or push, one hash per value, to tell what was edited there since
+const BASELINE = ".wrangler/sync/live-baseline.json";
+const hash = (value) => createHash("sha1").update(JSON.stringify(value)).digest("hex").slice(0, 12);
+const isEditable = (t) => isSynced(t) && !UPKEEP_TABLES.includes(t) && !UPKEEP_PREFIXES.some((p) => t.startsWith(p));
+const contentState = async (env) => {
+	const state = {};
+	for (const t of (await tables(env)).filter(isEditable)) {
+		state[t] = {};
+		for (const row of await rows(env.DB, `SELECT * FROM ${q(t)}${CONTENT_ROWS[t] ? ` WHERE ${CONTENT_ROWS[t]}` : ""}`)) {
+			state[t][row.id ?? hash(row)] = {
+				label: String(row.slug ?? row.title ?? row.label ?? row.name ?? row.id ?? "a row"),
+				values: Object.fromEntries(Object.entries(row).map(([column, value]) => [column, hash(value)])),
+			};
+		}
+	}
+	return state;
+};
+const liveEdits = (before, now) => {
+	const edits = [];
+	for (const t of new Set([...Object.keys(before), ...Object.keys(now)])) {
+		const [was, is] = [before[t] ?? {}, now[t] ?? {}];
+		for (const [key, row] of Object.entries(is)) {
+			if (!was[key]) edits.push(`${t}: ${row.label} added`);
+			else {
+				const changed = Object.keys(row.values).filter((column) => row.values[column] !== was[key].values[column]);
+				if (changed.length) edits.push(`${t}: ${row.label} changed (${changed.join(", ")})`);
+			}
+		}
+		for (const [key, row] of Object.entries(was)) if (!is[key]) edits.push(`${t}: ${row.label} removed`);
+	}
+	return edits;
+};
+if (direction === "push") {
+	const edits = existsSync(BASELINE) ? liveEdits(JSON.parse(readFileSync(BASELINE, "utf8")), await contentState(live.env)) : null;
+	if (!edits) console.log("\nNo record of live from a last pull, so edits made there can't be ruled out.");
+	else if (edits.length) console.log(`\nEdited on live since the last pull or push:\n${edits.map((line) => `  ${line}`).join("\n")}`);
+	if (!edits || edits.length) {
+		if (!overwrite) {
+			await local.dispose();
+			await live.dispose();
+			console.error("Not pushed. Pull first (it replaces local content, so redo local edits after it), or make the change on live. --overwrite pushes anyway and replaces those edits.");
+			process.exit(1);
+		}
+		console.log("--overwrite: the push replaces them.");
+	}
+}
+
 const statements = [to.env.DB.prepare("PRAGMA defer_foreign_keys = true")];
 const counts = {};
 // EmDash's triggers guard live edits (redirect write leases, media-usage fences) and would
 // reject or silently drop copied rows: drop them, copy, then recreate the source's
-const isSynced = (t) => t.startsWith(COLLECTION_PREFIX) || isContent(t) || t in CONTENT_ROWS;
 const triggers = async (env) => (await rows(env.DB, "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'")).filter((r) => isSynced(r.tbl_name));
 for (const { name } of await triggers(to.env)) statements.push(to.env.DB.prepare(`DROP TRIGGER IF EXISTS ${q(name)}`));
 const insert = async (table, where = "") => {
@@ -131,12 +184,14 @@ const missing = (await rows(from.env.DB, "SELECT storage_key AS key FROM media")
 
 const totalRows = Object.values(counts).reduce((a, b) => a + b, 0);
 console.log(`\n${fromName} → ${toName} (${siteUrl}): ${Object.keys(counts).length} tables, ${totalRows} rows, ${missing.length} media files to copy.`);
-console.log(`Replaces all content on ${toName}${direction === "push" ? ", including anything edited on live since the last pull" : ""}. Accounts, submissions and plugin settings stay.`);
-if (dryRun || (!yes && !process.stdin.isTTY)) {
+console.log(`Replaces all content on ${toName}. Accounts, submissions and plugin settings stay.`);
+const unattended = !dryRun && !yes && !process.stdin.isTTY;
+if (dryRun || unattended) {
 	for (const [t, n] of Object.entries(counts)) if (n) console.log(`  ${t}: ${n}`);
+	if (unattended) console.error("Nothing copied: there is no terminal to confirm in. Pass --yes.");
 	await local.dispose();
 	await live.dispose();
-	process.exit(0);
+	process.exit(unattended ? 1 : 0);
 }
 if (!yes) {
 	const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -183,6 +238,8 @@ if (differ.length) {
 	throw new Error(`MISMATCH after copy: ${differ.join(", ")}. Use the undo above.`);
 }
 console.log(`Verified: all ${Object.keys(counts).length} tables match.`);
+// Local now equals live, and nobody else edits local: record it as live's state
+writeFileSync(BASELINE, JSON.stringify(await contentState(local.env)));
 
 if (direction === "push") {
 	// Saving site settings purges every cached page (each carries the site-settings tag)
